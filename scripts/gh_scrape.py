@@ -359,10 +359,11 @@ def main():
     n_dl = 0
     n_passed = 0
     skip_counts = {}
+    margin = min(420.0, max(30.0, budget * 0.15))
     exe = ThreadPoolExecutor(max_workers=args.threads)
     try:
         for _, row in cand.iterrows():
-            if time_left() < 420:
+            if time_left() < margin:
                 log("time budget reached")
                 break
             if args.items and n_items >= args.items:
