@@ -1,0 +1,69 @@
+name: svsu-scrape
+
+on:
+  workflow_dispatch:
+    inputs:
+      shards:
+        description: "number of shards (1-4)"
+        default: "1"
+        required: false
+      max_minutes:
+        description: "max minutes per shard"
+        default: "330"
+        required: false
+      items:
+        description: "max items per shard (0 = unlimited)"
+        default: "0"
+        required: false
+
+concurrency:
+  group: svsu-scrape
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: pip install numpy pandas pyarrow requests huggingface_hub
+      - name: Run scraper shard
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: hello-test1/SVSUltra-48k
+          GH_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          SHARDS: ${{ inputs.shards || '1' }}
+          MAX_MINUTES: ${{ inputs.max_minutes || '330' }}
+          ITEMS: ${{ inputs.items || '0' }}
+        run: |
+          python scripts/gh_scrape.py --shard ${{ matrix.shard }} \
+            --shards "$SHARDS" --max-minutes "$MAX_MINUTES" --items "$ITEMS"
+
+  merge:
+    needs: [scrape]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: pip install numpy pandas pyarrow requests huggingface_hub
+      - name: Merge manifests
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: hello-test1/SVSUltra-48k
+        run: python scripts/gh_merge_manifests.py
