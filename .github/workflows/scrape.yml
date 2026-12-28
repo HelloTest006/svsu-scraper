@@ -38,9 +38,11 @@ jobs:
           python-version: "3.12"
       - name: Install deps
         run: pip install numpy pandas pyarrow requests huggingface_hub
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
       - name: Diag tools + net
         run: |
-          which ffprobe ffmpeg curl; ffprobe -version | head -1; curl --version | head -1
+          which ffprobe ffmpeg curl || true; ffprobe -version | head -1; curl --version | head -1
           curl -sS -o /dev/null -w 'archive.org speed=%{speed_download} B/s time=%{time_total}s size=%{size_download}\n' --max-time 90 -r 0-3000000 "https://archive.org/download/olp2026-03-15.dpa4081.flac24/olp2026-03-15t09.flac" || true
       - name: Run scraper shard
         env:
