@@ -147,7 +147,7 @@ def process_file(ident: str, pool_name: str, f: dict, dl_dir: Path, pool_dir: Pa
         ui = probe_url(url)
     except Exception as e:
         ui = None
-        out["probe_err"] = True
+        out["err"] = f"urlprobe:{type(e).__name__}:{str(e)[:120]}"
     if ui and ui["sample_rate"] and ui["sample_rate"] != 48000:
         out["skip"] = "sr_url"
         return out
@@ -168,9 +168,10 @@ def process_file(ident: str, pool_name: str, f: dict, dl_dir: Path, pool_dir: Pa
     out["t"] = round(t_dl, 1)
     try:
         info = ffprobe_info(str(dst))
-    except Exception:
+    except Exception as e:
         dst.unlink(missing_ok=True)
         out["skip"] = "probe_fail"
+        out["err"] = f"ffprobe:{type(e).__name__}:{str(e)[:120]}"
         return out
     sr, dur = info["sample_rate"], info["duration"]
     if sr != 48000 or not (MIN_TRACK_SECONDS < dur <= MAX_TRACK_SECONDS):
@@ -385,6 +386,7 @@ def main():
                     if r["skip"]:
                         key = r["skip"][:30]
                         skip_counts[key] = skip_counts.get(key, 0) + 1
+                        log(f"  skip {ident[:28]} {r.get('name','')[:36]} -> {r['skip']} | t={r.get('t')}s | {r.get('err','')}")
                     if r["passed"]:
                         rec = r["rec"]
                         rec["flac"] = Path(rec["flac"])
