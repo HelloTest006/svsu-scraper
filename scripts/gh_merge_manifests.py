@@ -50,6 +50,13 @@ def main():
     waves = waves.drop_duplicates(subset=["wave_id"], keep="last").sort_values("wave_id").reset_index(drop=True)
     sources = sources.drop_duplicates(subset=["track_id"], keep="last").sort_values("track_id").reset_index(drop=True)
 
+    # wave tar present on the repo but manifest says otherwise -> mark uploaded
+    present_tars = set(f for f in files if f.startswith("raw/") and f.endswith(".tar"))
+    mask = (waves["status"] != "uploaded") & (waves["path"].isin(present_tars))
+    if mask.any():
+        waves.loc[mask, "status"] = "uploaded"
+        print("fixed status for", int(mask.sum()), "waves present on repo")
+
     n_uploaded = int((waves["status"] == "uploaded").sum())
     tot_h = float(pd.to_numeric(waves["hours"], errors="coerce").sum())
     tot_gb = float(pd.to_numeric(waves["bytes"], errors="coerce").sum()) / 1e9
@@ -59,10 +66,23 @@ def main():
     wp, sp = work / "waves.parquet", work / "sources.parquet"
     waves.to_parquet(wp, index=False)
     sources.to_parquet(sp, index=False)
-    API.upload_file(path_or_fileobj=str(wp), path_in_repo="manifest/waves.parquet", repo_id=REPO,
-                    repo_type="dataset", commit_message=f"manifest: merge waves ({len(waves)} waves, {tot_h:.2f} h)")
-    API.upload_file(path_or_fileobj=str(sp), path_in_repo="manifest/sources.parquet", repo_id=REPO,
-                    repo_type="dataset", commit_message=f"manifest: merge sources ({len(sources)} tracks)")
+    import time
+
+    def upload_retry(path, path_in_repo, msg):
+        last = None
+        for attempt in range(6):
+            try:
+                API.upload_file(path_or_fileobj=str(path), path_in_repo=path_in_repo, repo_id=REPO,
+                                repo_type="dataset", commit_message=msg)
+                return
+            except Exception as e:
+                last = e
+                print(f"upload {path_in_repo} attempt {attempt} failed: {type(e).__name__} {str(e)[:160]}")
+                time.sleep(min(120, 20 * (attempt + 1)))
+        raise last
+
+    upload_retry(wp, "manifest/waves.parquet", f"manifest: merge waves ({len(waves)} waves, {tot_h:.2f} h)")
+    upload_retry(sp, "manifest/sources.parquet", f"manifest: merge sources ({len(sources)} tracks)")
     print("manifest updated")
 
 

@@ -7,10 +7,14 @@ State on HF dataset repo:
   manifest/pieces/<run>-s<shard>-waves.parquet / -sources.parquet
   raw/<pool>/wave-<wave_id>.tar           (wave_id = gh-<run>-s<shard>-<k>)
 
-Flow: load pool + claims -> take unclaimed items for this shard -> per item (tracks processed
-in parallel threads):
+Commit-rate control: HF allows 128 commits/hour per repo, so uploads are batched
+into a single `create_commit` (N wave tars + pieces parquet + claims jsonl) whenever
+BATCH_WAVES waves are pending or BATCH_MINUTES elapsed since the last commit.
+
+Flow: load pool + claims (jsonl + pieces-derived) -> unclaimed items for this shard ->
+per item (tracks processed in parallel threads):
   archive.org metadata -> flac list -> url ffprobe (skip non-48k) -> curl download ->
-  ffprobe -> native-48k gate -> wavepool -> wave tar upload -> pieces + claims update.
+  ffprobe -> native-48k gate -> wavepool -> wave tar -> batched commit.
 """
 from __future__ import annotations
 
@@ -31,7 +35,7 @@ from pathlib import Path
 
 import pandas as pd
 import requests
-from huggingface_hub import HfApi, hf_hub_download
+from huggingface_hub import HfApi, hf_hub_download, CommitOperationAdd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from svsu.gate import analyze_file, DEFAULT_THRESHOLDS  # noqa: E402
@@ -50,6 +54,8 @@ MAX_TRACK_SECONDS = 1800
 WAVE_TARGET_BYTES = 1_300_000_000
 WAVE_MAX_TRACKS = 25
 WAVE_TARGET_HOURS = 1.3
+BATCH_WAVES = 3
+BATCH_MINUTES = 12.0
 
 SRC_COLS = ["track_id", "wave_id", "pool", "item", "filename", "url", "status", "sr", "codec", "bits",
             "duration", "bit_rate", "sha256", "native48", "reasons", "title", "artist", "album", "track_title",
@@ -164,8 +170,7 @@ def process_file(ident: str, pool_name: str, f: dict, dl_dir: Path, pool_dir: Pa
         out["skip"] = "dl_fail"
         out["err"] = str(e)[:120]
         return out
-    t_dl = time.time() - t0
-    out["t"] = round(t_dl, 1)
+    out["t"] = round(time.time() - t0, 1)
     try:
         info = ffprobe_info(str(dst))
     except Exception as e:
@@ -243,7 +248,7 @@ def main():
     pieces_sources_repo = f"manifest/pieces/{run_id}-s{args.shard}-sources.parquet"
     log(f"run_id={run_id} shard={args.shard}/{args.shards} max_minutes={args.max_minutes} items={args.items} threads={args.threads}")
 
-    # ---- load state from HF
+    # ---- load state from HF (claims jsonl + items present in sources pieces)
     files = API.list_repo_files(REPO, repo_type="dataset")
     pool_path = hf_hub_download(REPO, "state/item_pool.parquet", repo_type="dataset", local_dir=str(work / "state"))
     pool = pd.read_parquet(pool_path)
@@ -259,49 +264,76 @@ def main():
                         claimed.add(json.loads(line)["item"])
                     except Exception:
                         pass
+    for f in files:
+        if f.startswith("manifest/pieces/") and f.endswith("-sources.parquet"):
+            try:
+                lp = hf_hub_download(REPO, f, repo_type="dataset", local_dir=str(work / "state" / "pieces"))
+                claimed.update(pd.read_parquet(lp, columns=["item"])["item"].astype(str).unique())
+            except Exception as e:
+                log("piece claims read failed:", f, type(e).__name__)
     cand = pool[~pool["identifier"].isin(claimed)].sort_values("rank").reset_index(drop=True)
     cand = cand[cand.index % args.shards == args.shard]
     log(f"pool={len(pool)} claim_files={n_claim_files} claimed={len(claimed)} unclaimed={len(pool)-len(claimed)} this_shard={len(cand)}")
 
     st = {"seq": 0, "wave_k": 0, "pool_files": [], "pool_bytes": 0, "pool_hours": 0.0,
-          "waves": [], "sources": [], "claims": []}
+          "waves": [], "sources": [], "claims": [], "pending_tars": [], "last_commit": time.time()}
     seq_lock = threading.Lock()
     seq_box = [0]
 
-    def upload_claims():
-        if not st["claims"]:
-            return
-        cp = work / "claims.jsonl"
-        with open(cp, "w", encoding="utf-8") as fh:
-            for cl in st["claims"]:
-                fh.write(json.dumps(cl) + "\n")
-        for attempt in range(3):
-            try:
-                API.upload_file(path_or_fileobj=str(cp), path_in_repo=claims_path_repo, repo_id=REPO,
-                                repo_type="dataset", commit_message=f"claims: {run_id} s{args.shard} ({len(st['claims'])} items)")
-                return
-            except Exception as e:
-                log("claims upload failed:", type(e).__name__, str(e)[:160])
-                time.sleep(3 + attempt * 5)
+    def write_local_files():
+        wp, sp, cp = work / "pw.parquet", work / "ps.parquet", work / "claims.jsonl"
+        if st["waves"] or st["sources"]:
+            pd.DataFrame(st["waves"], columns=WAVE_COLS).to_parquet(wp, index=False)
+            pd.DataFrame(st["sources"], columns=SRC_COLS).to_parquet(sp, index=False)
+        if st["claims"]:
+            with open(cp, "w", encoding="utf-8") as fh:
+                for cl in st["claims"]:
+                    fh.write(json.dumps(cl) + "\n")
+        return wp, sp, cp
 
-    def upload_pieces():
-        if not st["sources"] and not st["waves"]:
+    def commit_batch(force: bool = False, reason: str = ""):
+        """One HF commit with pending wave tars + pieces parquet + claims jsonl."""
+        ptars = st["pending_tars"]
+        if not force and not ptars:
             return
-        wdf = pd.DataFrame(st["waves"], columns=WAVE_COLS)
-        sdf = pd.DataFrame(st["sources"], columns=SRC_COLS)
-        wp, sp = work / "pw.parquet", work / "ps.parquet"
-        wdf.to_parquet(wp, index=False)
-        sdf.to_parquet(sp, index=False)
-        for attempt in range(3):
+        wp, sp, cp = write_local_files()
+        ops = []
+        for pt in ptars:
+            ops.append(CommitOperationAdd(path_in_repo=pt["path_in_repo"], path_or_fileobj=str(pt["path"])))
+        if st["waves"] or st["sources"]:
+            ops.append(CommitOperationAdd(path_in_repo=pieces_waves_repo, path_or_fileobj=str(wp)))
+            ops.append(CommitOperationAdd(path_in_repo=pieces_sources_repo, path_or_fileobj=str(sp)))
+        if st["claims"]:
+            ops.append(CommitOperationAdd(path_in_repo=claims_path_repo, path_or_fileobj=str(cp)))
+        if not ops:
+            return
+        msg = (f"P2: {run_id} s{args.shard} {reason}: {len(ptars)} waves, "
+               f"{sum(w['hours'] for w in st['waves']):.2f} h total, {len(st['claims'])} claimed")
+        last = ""
+        for attempt in range(6):
             try:
-                API.upload_file(path_or_fileobj=str(wp), path_in_repo=pieces_waves_repo, repo_id=REPO,
-                                repo_type="dataset", commit_message=f"pieces waves: {run_id} s{args.shard}")
-                API.upload_file(path_or_fileobj=str(sp), path_in_repo=pieces_sources_repo, repo_id=REPO,
-                                repo_type="dataset", commit_message=f"pieces sources: {run_id} s{args.shard}")
-                return
+                API.create_commit(repo_id=REPO, repo_type="dataset", operations=ops, commit_message=msg)
+                break
             except Exception as e:
-                log("pieces upload failed:", type(e).__name__, str(e)[:160])
-                time.sleep(3 + attempt * 5)
+                last = f"{type(e).__name__}: {str(e)[:200]}"
+                log("commit failed:", last)
+                time.sleep(min(120, 15 * (attempt + 1)) + attempt * 5)
+        else:
+            raise IOError(f"commit_batch failed after retries: {last}")
+        if ptars:
+            try:
+                info = API.get_paths_info(repo_id=REPO, paths=[p["path_in_repo"] for p in ptars], repo_type="dataset")
+                got = sum((x.size or 0) for x in info)
+                want = sum(p["bytes"] for p in ptars)
+                if got != want:
+                    log(f"WARN: remote size {got} != local {want} for batch")
+            except Exception as e:
+                log("size verify failed (non-fatal):", type(e).__name__)
+            for p in ptars:
+                Path(p["path"]).unlink(missing_ok=True)
+        st["pending_tars"] = []
+        st["last_commit"] = time.time()
+        log(f"commit OK: {msg}")
 
     def flush_wave(force: bool = False):
         if not st["pool_files"]:
@@ -321,19 +353,7 @@ def main():
         sha = sha256_file(tar_path)
         hours = sum(pf["duration"] for pf in pfiles) / 3600.0
         path_in_repo = f"raw/{pool_name}/{wid}.tar"
-        for attempt in range(4):
-            try:
-                API.upload_file(path_or_fileobj=str(tar_path), path_in_repo=path_in_repo, repo_id=REPO,
-                                repo_type="dataset", commit_message=f"P2: {path_in_repo} ({len(pfiles)} tracks, {hours:.2f} h)")
-                info = API.get_paths_info(repo_id=REPO, paths=[path_in_repo], repo_type="dataset")
-                if not info or info[0].size != b:
-                    raise IOError(f"remote size mismatch {info[0].size if info else None} != {b}")
-                break
-            except Exception as e:
-                log("wave upload failed:", type(e).__name__, str(e)[:160])
-                time.sleep(5 + attempt * 10)
-        else:
-            raise IOError("wave upload failed after retries")
+        st["pending_tars"].append({"path": str(tar_path), "path_in_repo": path_in_repo, "bytes": b, "wid": wid})
         st["waves"].append({"wave_id": wid, "pool": pool_name, "path": path_in_repo, "n_tracks": len(pfiles),
                             "hours": round(hours, 4), "bytes": b, "sha256": sha, "status": "uploaded",
                             "created_at": created, "uploaded_at": now()})
@@ -343,13 +363,13 @@ def main():
             st["sources"].append(rec)
             Path(pf["flac"]).unlink(missing_ok=True)
             Path(pf["json"]).unlink(missing_ok=True)
-        tar_path.unlink(missing_ok=True)
         st["pool_files"] = []
         st["pool_bytes"] = 0
         st["pool_hours"] = 0.0
         st["wave_k"] += 1
-        upload_pieces()
-        log(f"uploaded wave {wid} pool={pool_name}: {len(pfiles)} tracks {hours:.2f} h {b/1e9:.2f} GB")
+        log(f"built wave {wid} pool={pool_name}: {len(pfiles)} tracks {hours:.2f} h {b/1e9:.2f} GB (pending tars={len(st['pending_tars'])})")
+        if len(st["pending_tars"]) >= BATCH_WAVES or (time.time() - st["last_commit"]) > BATCH_MINUTES * 60:
+            commit_batch(reason="wave-batch")
 
     def time_left():
         return budget - (time.time() - t0)
@@ -407,7 +427,8 @@ def main():
                 log("item fail", ident, res["error"])
             st["claims"].append(res)
             n_items += 1
-            upload_claims()
+            if (time.time() - st["last_commit"]) > BATCH_MINUTES * 60:
+                commit_batch(reason="time")
             el = time.time() - t0
             log(f"item {ident} [{pool_name}] files={res['tracks']} passed={res['passed']} h={res['hours']:.2f} "
                 f"took={time.time()-ti:.0f}s | items={n_items} files={n_files} dl={n_dl} passed={n_passed} "
@@ -416,8 +437,7 @@ def main():
         exe.shutdown(wait=False, cancel_futures=True)
 
     flush_wave(force=True)
-    upload_pieces()
-    upload_claims()
+    commit_batch(force=True, reason="final")
     total_h = sum(w["hours"] for w in st["waves"])
     el = time.time() - t0
     log(f"DONE shard {args.shard}: items={n_items} files={n_files} dl={n_dl} passed={n_passed} "
